@@ -2,6 +2,27 @@
 
 All notable changes to LOKI are documented here.
 
+## [2.2.0] - 2026-12-02
+
+### Added
+- **Map tab** in the app's panel: this Mac, the connected machine and a curve per service between them,
+  with dots that move along the services that are up (faster at lower latency), thick orange curves for
+  slow ones and dashed red ones for down ones. Click a service to open it.
+- **"Back up" notifications** when a service that was reported down answers again.
+- **Notifications on/off** and **uptime trend in the menu bar** in Settings → General.
+- **Ports already in use:** before connecting, the app checks with `lsof` that no other program listens
+  on the machine's local ports, and names it (`node (pid 4242)`) instead of connecting. nginx's reload
+  reports success in that case, so the port used to stay with the other program unnoticed. The
+  Services tab shows *Port taken by …* on such a service.
+
+### Changed
+- The menu bar dot eases between colours and pulses while connecting, syncing or reloading; a Force
+  Touch trackpad taps once when a connect succeeds.
+- The panel's **Machines** tab shows the connected machine as a card with Reconnect and Disconnect, and
+  the others grouped into Online, Offline and Not checked yet, with address, service count and latency,
+  a Connect button on hover and Copy IP / Edit in the context menu. Settings → Machines lists each
+  machine with its status, address and service count.
+
 ## [2.1.0] - 2026-11-18
 
 ### Added

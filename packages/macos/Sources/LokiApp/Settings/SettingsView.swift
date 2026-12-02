@@ -268,6 +268,14 @@ struct GeneralView: View {
             Picker("Health check", selection: Binding(get: { Int(model.interval) }, set: { model.setInterval($0) })) {
                 ForEach(HealthInterval.choices, id: \.self) { Text(Self.label($0)).tag($0) }
             }
+            Toggle(isOn: Binding(get: { model.notificationsOn }, set: { model.setNotifications($0) })) {
+                Text("Notifications")
+                Text("When a service has been down for a minute, and when it's back up.")
+            }
+            Toggle(isOn: Binding(get: { model.menuBarTrend }, set: { model.setMenuBarTrend($0) })) {
+                Text("Uptime trend in the menu bar")
+                Text("A small line of the last 20 checks next to the machine's name.")
+            }
             LabeledContent("Data folder") {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.engine.paths.machines]) }
             }

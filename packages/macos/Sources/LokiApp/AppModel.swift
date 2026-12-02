@@ -35,6 +35,15 @@ final class AppModel {
     var interval = TimeInterval(HealthInterval.sanitized(UserDefaults.standard.integer(forKey: "healthInterval")))
     /// Version of a newer release, when GitHub has one.
     var update: String?
+    /// Down / back up notifications (Settings → General). App-only, like the interval.
+    var notificationsOn = UserDefaults.standard.object(forKey: "notifications") as? Bool ?? true
+    /// A tiny uptime trend next to the name in the menu bar (Settings → General).
+    var menuBarTrend = UserDefaults.standard.bool(forKey: "menuBarTrend")
+    /// Active machine's services whose local port another program holds: service -> "node (pid 4242)".
+    /// Checked with the panel open, like the HTTP status.
+    var portOwners: [String: String] = [:]
+    /// Fastest service per machine in ms; nil when none answered. For the Machines tab.
+    var machineLatency: [String: Int] = [:]
 
     /// Whether the menu bar panel shows. Closed, a check probes only the connected machine's services,
     /// which the menu bar title and notifications need; open, also what only the panel shows: the
@@ -43,6 +52,8 @@ final class AppModel {
     @ObservationIgnored private var lastFullCheck = Date.distantPast
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var openSettings: ((SettingsTab) -> Void)?
+    /// Opens Settings → Machines with this machine selected.
+    @ObservationIgnored var editMachine: ((String) -> Void)?
     @ObservationIgnored private var notified: Set<String> = []
     @ObservationIgnored private var checking = false
     @ObservationIgnored private var recheck = false
@@ -77,7 +88,7 @@ final class AppModel {
             loadError = error.localizedDescription
         }
         let name = store.activeName()
-        if name != active { status = [:] }
+        if name != active { status = [:]; portOwners = [:] }
         active = name
         connectedSince = name == nil ? nil : store.modified(engine.paths.active)
         lastSync = store.modified(engine.paths.machines)
@@ -184,6 +195,8 @@ final class AppModel {
         }
         let seen = latency.mapValues { $0.values.contains { $0 != nil } }
         reachable = full ? seen : reachable.merging(seen) { $1 }
+        let fastest = latency.compactMapValues { $0.values.compactMap { $0 }.min() }
+        machineLatency = full ? fastest : machineLatency.filter { $0.key != active }.merging(fastest) { $1 }
 
         guard let name = active, let machine = machines[name] else {
             status = [:]
@@ -196,6 +209,8 @@ final class AppModel {
                 for (s, p) in machine.ports { group.addTask { (s, await httpProbe(port: p.local)) } }
                 for await (s, h) in group { http[s] = h }
             }
+            let taken = await portListeners(machine.ports.values.map(\.local))
+            portOwners = machine.ports.compactMapValues { taken[$0.local] }
         }
 
         let now = Date()
@@ -214,7 +229,9 @@ final class AppModel {
                 }
             } else {
                 downSince[key] = nil
-                notified.remove(key)
+                if notified.remove(key) != nil {
+                    notify(title: "\(s) is back up", body: "\(name) · \(machine.ip):\(p.remote) · \(ms ?? 0) ms")
+                }
             }
         }
         status = next
@@ -234,7 +251,16 @@ final class AppModel {
     func connect(_ name: String) {
         recents = Array(([name] + recents.filter { $0 != name }).prefix(3))
         UserDefaults.standard.set(recents, forKey: "recents")
-        perform("Connecting") { try await $0.connect(name) }
+        perform("Connecting", succeeded: {
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        }) { engine in
+            // App-only check: nginx's reload succeeds even when it can't take a port, so name the program first
+            if let machine = try engine.store.load()[name] {
+                let taken = PortsInUse(machine: machine, listeners: await portListeners(machine.ports.values.map(\.local)))
+                if !taken.taken.isEmpty { throw taken }
+            }
+            try await engine.connect(name)
+        }
     }
 
     func disconnect() { perform("Disconnecting") { try await $0.disconnect() } }
@@ -248,13 +274,16 @@ final class AppModel {
     }
 
     /// Runs an engine operation with a busy label; shows failures in an alert; refreshes state.
-    func perform(_ label: String, _ operation: @escaping @Sendable (LokiEngine) async throws -> Void) {
+    func perform(_ label: String, succeeded: (() -> Void)? = nil,
+                 _ operation: @escaping @Sendable (LokiEngine) async throws -> Void) {
         let engine = self.engine
         Task {
             busy = label
-            defer { busy = nil }
+            onChange?()  // the menu bar dot pulses while busy
+            defer { busy = nil; onChange?() }
             do {
                 try await operation(engine)
+                succeeded?()
             } catch {
                 showError(title: "\(label.replacingOccurrences(of: "ing", with: "")) failed", error)
             }
@@ -273,6 +302,17 @@ final class AppModel {
         if alert.runModal() == .alertFirstButtonReturn, case NginxError.needsRoot = error { openSettings?(.setup) }
     }
 
+    func setNotifications(_ on: Bool) {
+        notificationsOn = on
+        UserDefaults.standard.set(on, forKey: "notifications")
+    }
+
+    func setMenuBarTrend(_ on: Bool) {
+        menuBarTrend = on
+        UserDefaults.standard.set(on, forKey: "menuBarTrend")
+        onChange?()
+    }
+
     func setOpenAtLogin(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -283,6 +323,7 @@ final class AppModel {
     }
 
     private func notify(title: String, body: String) {
+        guard notificationsOn else { return }
         // ponytail: osascript works for an unsigned app but shows under Script Editor;
         // switch to UNUserNotificationCenter once the app is Developer ID signed.
         let script = "display notification \(appleString(body)) with title \(appleString(title))"
