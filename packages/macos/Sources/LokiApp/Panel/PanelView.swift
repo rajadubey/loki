@@ -2,7 +2,7 @@ import AppKit
 import LokiCore
 import SwiftUI
 
-enum PanelTab: String, CaseIterable { case services = "Services", machines = "Machines", log = "Log" }
+enum PanelTab: String, CaseIterable { case services = "Services", map = "Map", machines = "Machines", log = "Log" }
 
 /// Popover UI state (not @State: see Components.swift).
 @MainActor @Observable
@@ -11,6 +11,7 @@ final class PanelUI {
     var switcherOpen = false
     var query = ""
     var showAll = false
+    var hovered: String?  // machine row under the pointer, in the Machines tab
 }
 
 /// The menu bar popover: machine switcher, health, services, machines and log.
@@ -51,6 +52,12 @@ struct PanelView: View {
                     .pickerStyle(.segmented).labelsHidden()
                     switch ui.tab {
                     case .services: ServicesTab(model: model, ui: ui)
+                    case .map:
+                        if let name = model.active, let machine = model.activeMachine {
+                            PortMap(model: model, name: name, machine: machine)
+                        } else {
+                            ServicesTab(model: model, ui: ui)  // its "pick a machine" state
+                        }
                     case .machines: MachinesTab(model: model, ui: ui)
                     case .log: LogTab(lines: model.logLines)
                     }
@@ -277,8 +284,9 @@ struct ServiceRow: View {
         case .unknown: 0
         default: min(1, max(0.04, Double(st.latencyMs ?? 0) / 600))
         }
-        let caption = st.health == .down ? model.downLabel(for: name)
-            : (st.http ?? (st.health == .unknown ? "Checking…" : "TCP open"))
+        let taken = model.portOwners[name]
+        let caption = taken.map { "Port taken by \($0)" } ?? (st.health == .down ? model.downLabel(for: name)
+            : (st.http ?? (st.health == .unknown ? "Checking…" : "TCP open")))
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(name).lineLimit(1)
@@ -295,7 +303,7 @@ struct ServiceRow: View {
             HStack {
                 Text(":\(String(ports.local)) → \(String(ports.remote))")
                 Spacer()
-                Text(caption)
+                Text(caption).foregroundStyle(taken == nil ? Color.secondary : .orange).lineLimit(1)
             }
             .font(.caption2).foregroundStyle(.secondary)
         }
@@ -310,21 +318,149 @@ struct ServiceRow: View {
     }
 }
 
+/// Every machine: the connected one as a card on top, then the rest grouped by whether they answer.
 struct MachinesTab: View {
     let model: AppModel
     let ui: PanelUI
 
     var body: some View {
-        let names = model.machines.keys.sorted()
-        ScrollView {
-            VStack(spacing: 2) { ForEach(names, id: \.self) { n in MachineRow(model: model, name: n) { model.connect(n) } } }
+        if model.machines.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: "server.rack").font(.title2).foregroundStyle(.secondary)
+                Text("No machines yet.").font(.callout)
+                HStack {
+                    Button("Add machine") { model.openSettings?(.machines) }
+                    Button("Sync") { model.sync() }
+                }
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 20)
+        } else {
+            let names = filterMachines(Array(model.machines.keys), query: ui.query, recents: [])
+            let others = names.filter { $0 != model.active }
+            let groups = Set(others.map { model.reachable[$0] }).count
+            if model.machines.count > 5 {
+                TextField("Search machines", text: Binding(ui, \.query)).textFieldStyle(.roundedBorder)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let active = model.active, names.contains(active) { ConnectedCard(model: model, name: active) }
+                    group("Online", others.filter { model.reachable[$0] == true })
+                    group("Offline", others.filter { model.reachable[$0] == false })
+                    group("Not checked yet", others.filter { model.reachable[$0] == nil })
+                    if names.isEmpty {
+                        Text("No machine matches “\(ui.query)”").font(.caption).foregroundStyle(.secondary).padding(.top, 6)
+                    }
+                }
+            }
+            .frame(height: min(CGFloat(others.count) * 44 + CGFloat(groups) * 28 + (model.active == nil ? 10 : 150), 380))
+            HStack {
+                Button("Add or edit…") { model.openSettings?(.machines) }
+                Spacer()
+                Button { model.sync() } label: { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
+            }
+            .controlSize(.small)
         }
-        .frame(height: min(max(CGFloat(names.count), 1) * 40, 360))
-        HStack {
-            Button("Edit machines…") { model.openSettings?(.machines) }
-            Spacer()
-            if model.active != nil { Button("Disconnect") { model.disconnect() } }
+    }
+
+    @ViewBuilder private func group(_ title: String, _ names: [String]) -> some View {
+        if !names.isEmpty {
+            Text(title.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 6)
+            ForEach(names, id: \.self) { MachineCard(model: model, ui: ui, name: $0) }
         }
+    }
+}
+
+/// The connected machine: services up, and the actions that only make sense for it.
+struct ConnectedCard: View {
+    let model: AppModel
+    let name: String
+
+    var body: some View {
+        let machine = model.machines[name]
+        let c = model.counts
+        let total = machine?.ports.count ?? 0
+        let share = total == 0 ? 0 : Double(c.up + c.slow) / Double(total)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("CONNECTED", systemImage: "bolt.horizontal.fill").font(.caption2.weight(.bold)).foregroundStyle(Color.accentColor)
+                Spacer()
+                Text(model.status.isEmpty ? "Checking…" : "\(c.up + c.slow)/\(total) up").font(.caption).monospacedDigit()
+            }
+            Text(name).font(.headline).lineLimit(1)
+            Text("\(machine?.ip ?? "") · \(total) service\(total == 1 ? "" : "s")").font(.caption).foregroundStyle(.secondary)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.quaternary)
+                    Capsule().fill(c.down > 0 || c.slow > 0 ? Color.orange : .green).frame(width: g.size.width * share)
+                }
+            }
+            .frame(height: 5)
+            .accessibilityLabel("\(c.up + c.slow) of \(total) services up")
+            HStack {
+                Button("Reconnect") { model.connect(name) }
+                Button("Disconnect") { model.disconnect() }
+                Spacer()
+                Button { copyToClipboard(machine?.ip ?? "") } label: { Image(systemName: "doc.on.doc") }
+                    .buttonStyle(.borderless).help("Copy \(machine?.ip ?? "")").accessibilityLabel("Copy IP address")
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor.opacity(0.35)))
+    }
+}
+
+/// A machine you can switch to. Hovering shows Connect; a click anywhere on the row does the same.
+struct MachineCard: View {
+    let model: AppModel
+    let ui: PanelUI
+    let name: String
+
+    var body: some View {
+        let machine = model.machines[name]
+        let reach = model.reachable[name]
+        let color: Color = reach == nil ? .gray : reach! ? .green : .red
+        let hovered = ui.hovered == name
+        let count = machine?.ports.count ?? 0
+        let detail = [machine?.ip ?? "", "\(count) service\(count == 1 ? "" : "s")",
+                      reach == false ? "no answer" : model.machineLatency[name].map { "\($0) ms" }].compactMap { $0 }
+        Button { model.connect(name) } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill(color.opacity(0.15))
+                    Image(systemName: "server.rack").font(.system(size: 12)).foregroundStyle(color)
+                }
+                .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).lineLimit(1)
+                    Text(detail.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if hovered {
+                    Text("Connect").font(.caption.weight(.medium)).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Color.accentColor, in: Capsule())
+                } else if model.recents.contains(name) {
+                    Image(systemName: "clock.arrow.circlepath").font(.caption).foregroundStyle(.tertiary).help("Used recently")
+                }
+            }
+            .padding(.vertical, 4).padding(.horizontal, 6)
+            .background(hovered ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { ui.hovered = name } else if ui.hovered == name { ui.hovered = nil }
+        }
+        .contextMenu {
+            Button("Connect") { model.connect(name) }
+            Button("Copy IP address") { copyToClipboard(machine?.ip ?? "") }
+            Button("Edit…") { model.editMachine?(name) }
+        }
+        .help("Connect to \(name)")
+        .accessibilityLabel("\(name), \(reach == true ? "online" : reach == false ? "offline" : "not checked")")
+        .accessibilityHint("Connects to this machine")
     }
 }
 

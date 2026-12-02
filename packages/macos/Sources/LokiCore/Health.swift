@@ -95,3 +95,47 @@ public func httpProbe(port: Int, host: String = "127.0.0.1") async -> String? {
     body.task.cancel()
     return (response as? HTTPURLResponse).map { "HTTP \($0.statusCode)" }
 }
+
+/// What else listens on the given local ports, from `lsof`: port -> "node (pid 4242)". nginx is left
+/// out (it's ours), and a failing lsof gives nothing, so it never blocks a connect.
+public func portListeners(_ ports: [Int], runner: CommandRunner = ProcessRunner()) async -> [Int: String] {
+    let r = await runner.run("lsof", ["-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-Fpcn"])
+    return r.succeeded ? parseListeners(r.output, ports: Set(ports)) : [:]
+}
+
+/// `lsof -F pcn` output: a `p<pid>` line, a `c<command>` line, then `n<address>:<port>` per socket.
+func parseListeners(_ output: String, ports: Set<Int>) -> [Int: String] {
+    var result: [Int: String] = [:]
+    var pid = "", command = ""
+    for line in output.split(separator: "\n") {
+        let value = String(line.dropFirst())
+        switch line.first {
+        case "p": pid = value; command = ""
+        case "c": command = value
+        case "n":
+            guard command != "nginx", let port = value.split(separator: ":").last.flatMap({ Int($0) }),
+                  ports.contains(port) else { continue }
+            result[port] = "\(command) (pid \(pid))"
+        default: break
+        }
+    }
+    return result
+}
+
+/// Connecting would hand nginx a port another program already listens on. nginx's reload still
+/// reports success then, and the port keeps going to that program, so this is checked first.
+public struct PortsInUse: LocalizedError {
+    /// (service, local port, "node (pid 4242)")
+    public let taken: [(service: String, port: Int, owner: String)]
+
+    public init(machine: Machine, listeners: [Int: String]) {
+        taken = machine.ports.compactMap { s, p in listeners[p.local].map { (s, p.local, $0) } }
+            .sorted { $0.port < $1.port }
+    }
+
+    public var errorDescription: String? {
+        let lines = taken.map { "Port \($0.port) (\($0.service)) is in use by \($0.owner)." }
+        return (lines + ["Stop that program, or change the local port in Settings → Machines, then connect again."])
+            .joined(separator: "\n")
+    }
+}

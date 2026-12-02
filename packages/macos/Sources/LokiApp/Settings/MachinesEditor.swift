@@ -121,6 +121,10 @@ final class MachinesEditorModel {
         drafts[i].shared = on
     }
 
+    func select(_ name: String) {
+        if let d = drafts.first(where: { $0.originalName == name }) { selection = d.id }
+    }
+
     func removeSelected() {
         guard let i = selectedIndex else { return }
         drafts.remove(at: i)
@@ -240,16 +244,23 @@ struct MachinesEditorView: View {
         VStack(spacing: 0) {
             List(selection: Binding(editor, \.selection)) {
                 ForEach(editor.drafts) { d in
-                    HStack {
-                        Text(d.name.isEmpty ? "Untitled" : d.name)
+                    let reach = d.originalName.flatMap { model.reachable[$0] }
+                    let count = d.shared ? editor.shared.count : d.services.count
+                    HStack(spacing: 8) {
+                        StatusDot(color: reach == nil ? .gray : reach! ? .green : .red)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(d.name.isEmpty ? "Untitled" : d.name).lineLimit(1)
+                            Text("\(d.ip.isEmpty ? "No address" : d.ip) · \(count) service\(count == 1 ? "" : "s")")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
                         Spacer()
                         if d.shared {
                             Image(systemName: "link").font(.caption).foregroundStyle(.secondary)
                                 .help("Uses the shared services").accessibilityLabel("Uses the shared services")
                         }
                         if d.originalName != nil && d.originalName == model.active {
-                            Image(systemName: "checkmark").font(.caption).foregroundStyle(.secondary)
-                                .accessibilityLabel("Connected")
+                            Image(systemName: "bolt.horizontal.fill").font(.caption).foregroundStyle(Color.accentColor)
+                                .help("Connected").accessibilityLabel("Connected")
                         }
                     }
                     .tag(d.id)
