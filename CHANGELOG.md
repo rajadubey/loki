@@ -2,7 +2,7 @@
 
 All notable changes to LOKI are documented here.
 
-## [Unreleased]
+## [2.2.0] - 2026-12-02
 
 ### Added
 - **Map tab** in the app's panel: this Mac, the connected machine and a curve per service between them,
